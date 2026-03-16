@@ -1,0 +1,17 @@
+# R / RStudio
+.Rhistory
+.RData
+.Rproj.user/
+
+# Knitr/Quarto cache and output
+*_cache/
+*_files/
+
+# Rendered output (regenerate from .qmd)
+*.html
+
+# macOS
+.DS_Store
+
+# Microsoft Office lock files
+~$*

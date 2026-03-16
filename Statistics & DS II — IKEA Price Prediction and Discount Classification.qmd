@@ -1,0 +1,1538 @@
+---
+title: "Statistics & DS II — IKEA Price Prediction and Discount Classification"
+subtitle: "End-to-end ML workflow"
+author: "Abdullah Tadmuri"
+date: last-modified
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 3
+    toc-location: left
+    number-sections: false
+    code-fold: true
+    code-summary: "Show/hide code"
+    df-print: paged
+    embed-resources: true
+
+  pdf:
+    pdf-engine: xelatex
+    number-sections: true
+    geometry: a4paper
+    fontsize: 11pt
+
+execute:
+  echo: true
+  warning: false
+  message: false
+  error: true
+  cache: false
+
+editor: visual
+---
+
+```{r Setup, include=FALSE}
+
+rm(list = ls())
+set.seed(123)
+
+library(tidyverse)
+library(stringr)
+library(forcats)
+library(scales)
+library(tidymodels)
+library(patchwork)
+
+# Engines
+library(glmnet)
+library(ranger)
+library(xgboost)
+
+# Plots + helpers
+library(ggrepel)
+library(grid)
+
+library(ragg)
+
+tidymodels_prefer()
+theme_set(theme_minimal(base_size = 13))
+
+```
+
+## Introduction
+
+This project develops a complete and internally consistent machine-learning workflow to analyze IKEA product data with two related but distinct objectives. The first objective is to predict product prices using supervised regression models. The second objective is to classify whether a product is discounted, based on its observable characteristics. The two tasks are connected conceptually but treated separately in modeling to avoid information leakage and to preserve clear economic interpretation.
+
+The dataset contains several thousand IKEA products and combines numerical information on prices and physical dimensions with high-dimensional categorical descriptors such as product category and designer, as well as short textual descriptions. This structure makes the data well suited for comparing classical linear models with more flexible, non-linear machine-learning approaches. The analysis proceeds in a structured manner: descriptive analysis and exploratory visualization motivate modeling choices; data preparation and target construction ensure internal validity; and multiple models are trained, tuned, and evaluated under a common validation framework.
+
+Throughout the report, emphasis is placed on out-of-sample performance, statistical appropriateness of evaluation metrics, and careful interpretation of results. All conclusions are grounded directly in the empirical outputs produced by the models.
+
+### 1. Data loading and descriptive analysis
+
+```{r Load the Data }
+
+DATA_PATH <- "First Assignment /ikea_data.csv" 
+ikea <- readr::read_csv(DATA_PATH, show_col_types = FALSE)
+
+
+```
+
+### 1.1 Dataset structure and composition
+
+The analysis is based on a dataset of 3,694 IKEA products described by 13 variables in their raw form. These variables span multiple data types, including numerical measurements, categorical descriptors, logical indicators, and short text fields. Numerical variables capture product price and physical dimensions, categorical variables describe product category and designer, and logical indicators record availability characteristics such as online sellability and the presence of alternative color options. A short textual description provides additional qualitative information about each product.
+
+The dataset is large enough to support both classical statistical modeling and more flexible machine learning approaches, while remaining sufficiently compact to allow detailed exploratory analysis and diagnostic evaluation. The coexistence of continuous variables, high-cardinality categorical predictors, and text-derived information makes the data particularly suitable for comparing linear models, regularized methods, and tree-based algorithms within a unified framework.
+
+```{r Dataset size and variable composition }
+
+desc_structure <- tibble(
+  n_rows    = nrow(ikea),
+  n_columns = ncol(ikea),
+  n_numeric   = sum(map_lgl(ikea, is.numeric)),
+  n_character = sum(map_lgl(ikea, is.character)),
+  n_logical   = sum(map_lgl(ikea, is.logical)),
+  n_factor    = sum(map_lgl(ikea, is.factor))
+)
+desc_structure
+```
+
+### 1.2 Variable roles and modeling relevance
+
+Each variable in the dataset plays a clearly defined analytical role. Product price serves as the continuous outcome variable in the regression task, while a binary discount indicator is constructed from historical pricing information for the classification task. Physical dimensions—width, height, and depth—are treated as numerical predictors that proxy product size and, indirectly, material usage.
+
+Product category and designer are included as categorical predictors capturing qualitative differences in product positioning and design attribution. Two logical variables, online availability and the presence of alternative color options, are incorporated as predictors reflecting product availability characteristics rather than intrinsic design features.
+
+Short product descriptions are not used directly in their raw textual form. Instead, they are transformed into a simple numerical representation based on description length, allowing limited textual information to enter the models without introducing high-dimensional sparse features. Identifiers and metadata variables, such as item IDs, product names, and URLs, are excluded from modeling to prevent information leakage and ensure that predictions rely solely on meaningful product attributes.
+
+```{r Variable roles and modeling relevance }
+
+desc_roles <- tibble(
+  variable = names(ikea),
+  role = case_when(
+    variable == "price" ~ "Target variable (price regression)",
+    variable == "old_price" ~ "Used to construct discount classification target",
+    variable %in% c("width", "height", "depth") ~ "Numeric predictors (product size)",
+    variable %in% c("category", "designer") ~ "Categorical predictors",
+    variable %in% c("sellable_online", "other_colors") ~ "Binary predictors",
+    variable == "short_description" ~ "Text-derived predictor",
+    variable %in% c("item_id", "name", "link") ~ "Identifiers / metadata",
+    TRUE ~ "Other"
+  )
+)
+
+desc_roles
+
+
+```
+
+### 1.3 Missing values assessment
+
+An assessment of missing values shows that the dataset is fully complete for all variables used in the analysis. None of the numerical, categorical, binary, or textual variables contain missing observations. This eliminates the need for imputation strategies and allows the full dataset to be retained for both regression and classification tasks. As a result, any differences in model performance can be attributed to modeling choices rather than data loss due to missingness.
+
+```{r Missing values assessment}
+
+desc_missing <- ikea |>
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "n_missing"
+  ) |>
+  arrange(desc(n_missing))
+
+desc_missing
+
+```
+
+### 1.4 Numerical variable summaries
+
+Product prices display pronounced right skewness. While the median price is approximately 545, the mean exceeds 1,000, indicating that a relatively small number of high-priced items exert a strong influence on the average. The maximum observed price approaches 9,600, and the standard deviation is larger than the mean, yielding a coefficient of variation greater than one. This combination of skewness and dispersion highlights substantial heterogeneity in product pricing.
+
+Such variability makes price prediction inherently challenging and motivates the use of modeling approaches capable of capturing non-linear relationships and complex interactions. It also justifies the use of evaluation metrics such as mean absolute error alongside RMSE, as the latter is particularly sensitive to extreme values.
+
+Average product dimensions further confirm substantial variation in physical size across items. Width and depth, in particular, show wide dispersion, reinforcing their relevance as key numerical predictors in regression models.
+
+```{r Numerical variable summaries}
+
+desc_numeric <- ikea |>
+  summarise(
+    price_min    = min(price, na.rm = TRUE),
+    price_q1     = quantile(price, 0.25, na.rm = TRUE),
+    price_median = median(price, na.rm = TRUE),
+    price_mean   = mean(price, na.rm = TRUE),
+    price_q3     = quantile(price, 0.75, na.rm = TRUE),
+    price_max    = max(price, na.rm = TRUE),
+    price_sd     = sd(price, na.rm = TRUE),
+    price_cv     = sd(price, na.rm = TRUE) / mean(price, na.rm = TRUE),
+    width_mean   = mean(width, na.rm = TRUE),
+    height_mean  = mean(height, na.rm = TRUE),
+    depth_mean   = mean(depth, na.rm = TRUE)
+  )
+desc_numeric
+
+```
+
+### 1.5 Binary feature distributions
+
+Binary predictors exhibit markedly different distributions. Almost all products are sellable online, resulting in near-zero variance for this variable and limiting its standalone predictive power. In contrast, approximately 41% of products are available in multiple colors, indicating meaningful variation that may carry predictive signal, particularly for the discount classification task.
+
+These imbalances are explicitly accounted for during model evaluation through the use of metrics that are robust to class prevalence and asymmetric error costs, especially in the classification setting.
+
+```{r Binary feature distributions}
+
+desc_binary <- ikea |>
+  summarise(
+    sellable_online_rate = mean(sellable_online),
+    other_colors_rate = mean(other_colors == "Yes")
+  )
+
+desc_binary
+```
+
+### 1.6 Category structure
+
+Products are distributed across 17 distinct categories, with substantial imbalance in category sizes. A small number of categories—such as tables and desks, bookcases, chairs, and sofas—account for a large share of the observations, while several categories contain relatively few products.
+
+This uneven structure increases the effective dimensionality of categorical predictors and creates challenges for unregularized linear models, which may overfit rare categories. It therefore motivates the use of regularization techniques and tree-based methods, which are better equipped to handle imbalanced categorical structures and automatically adapt to varying levels of category support.
+
+```{r Category structure}
+
+desc_categories <- ikea |>
+  count(category, sort = TRUE)
+
+desc_categories
+
+```
+
+### 1.7 Price–size relationships
+
+Strong positive relationships are observed between product price and physical dimensions. Width and depth exhibit particularly high correlations with price, while height shows a weaker but still positive association. When dimensions are combined into a single volume measure, the correlation with price increases further, indicating that overall product size is a major determinant of price.
+
+These findings provide a clear economic interpretation for the inclusion of dimensional variables in all regression models. They also reinforce the expectation that linear models may struggle to capture the full complexity of size–price relationships, thereby motivating the inclusion of non-linear and interaction-capable modeling approaches in later sections.
+
+```{r Price–size relationships}
+
+desc_size_price <- ikea |>
+  mutate(volume = width * height * depth) |>
+  summarise(
+    corr_price_width  = cor(price, width,  use = "pairwise.complete.obs"),
+    corr_price_height = cor(price, height, use = "pairwise.complete.obs"),
+    corr_price_depth  = cor(price, depth,  use = "pairwise.complete.obs"),
+    corr_price_volume = cor(price, volume, use = "pairwise.complete.obs")
+  )
+desc_size_price
+```
+
+## 2. Exploratory Data Analysis (Core Visualizations)
+
+This section presents a focused exploratory analysis of the IKEA product data, with the objective of understanding price distributions, category structure, and the relationship between physical dimensions and price. These patterns directly inform the modeling decisions adopted in later sections.
+
+### 2.1 Price Distribution
+
+The distribution of raw product prices exhibits pronounced right skewness. A large concentration of products is priced at relatively low levels, while a long right tail extends toward high-end items. Although most products are priced below €1,000, a non-negligible number reach several thousand euros, with observed prices approaching €10,000. As a consequence, summary measures such as the mean are strongly influenced by extreme values and do not adequately represent a typical product.
+
+Applying a logarithmic (base-10) transformation substantially alters the shape of the distribution. On the log scale, prices appear considerably more symmetric, with a clearer central tendency and reduced influence of extreme observations. This transformation stabilizes variance and produces a distribution that is closer to unimodal and approximately bell-shaped. From a modeling perspective, these properties support the use of log-transformed price as the regression target, as it improves numerical stability and strengthens linear relationships between price and predictors.
+
+```{r eda tabels, message=FALSE, warning=FALSE }
+# Summary tables used in EDA plots
+
+cat_count <- ikea |>
+  count(category, sort = TRUE)
+
+cat_mean <- ikea |>
+  group_by(category) |>
+  summarise(mean_price = mean(price, na.rm = TRUE), .groups = "drop") |>
+  arrange(desc(mean_price))
+```
+
+```{r eda-price-distribution, fig.width=9, fig.height=5, message=FALSE, warning=FALSE}
+# Price distribution (raw)
+
+p_price_hist <- ggplot(ikea, aes(price)) +
+  geom_histogram(bins = 50, fill = "grey35", color = "white") +
+  scale_x_continuous(
+    breaks = pretty_breaks(8),
+    labels = label_number(big.mark = ",")
+  ) +
+  labs(
+    title = "Price distribution (raw)",
+    x = "Price",
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+p_price_hist
+```
+
+```{r eda-price-distribution-log, fig.width=9, fig.height=5, message=FALSE, warning=FALSE}
+# Price distribution (log10)
+
+p_price_log <- ggplot(ikea, aes(price)) +
+  geom_histogram(bins = 50, fill = "grey35", color = "white") +
+  scale_x_log10(
+    breaks = log_breaks(6),
+    labels = label_number(big.mark = ",")
+  ) +
+  labs(
+    title = "Price distribution (log10)",
+    x = "Price (log10)",
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+p_price_log
+
+```
+
+### 2.2 Product Categories: Volume and Pricing Structure
+
+Products are unevenly distributed across categories. A small number of high-volume categories—most notably Tables & desks, Bookcases & shelving units, Chairs, and Sofas & armchairs—account for a substantial share of observations, while several categories contain relatively few products. This imbalance implies that category-level effects may be estimated with differing levels of precision and motivates the use of regularization to stabilize coefficients associated with sparse categories.
+
+Average prices also vary substantially across categories and are not determined solely by category size. Categories such as Wardrobes, Sofas & armchairs, and Beds exhibit the highest mean prices, reflecting larger physical dimensions and greater material complexity. In contrast, categories including Children’s furniture, Nursery furniture, and Café furnitureare associated with substantially lower average prices. Importantly, some high-volume categories—most notably Chairs—display moderate mean prices, indicating that product popularity does not necessarily coincide with higher cost. This heterogeneity suggests that category membership captures meaningful structural information relevant for price prediction.
+
+```{r eda-category-counts, fig.width=9, fig.height=6, message=FALSE, warning=FALSE}
+# Products by category (counts)
+
+p_cat_count <- ggplot(cat_count, aes(x = fct_reorder(category, n), y = n)) +
+  geom_col(fill = "grey35") +
+  coord_flip() +
+  scale_y_continuous(breaks = pretty_breaks(8)) +
+  labs(
+    title = "Products by category",
+    x = NULL,
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+p_cat_count
+```
+
+```{r eda-category-mean-price, fig.width=9, fig.height=5, message=FALSE, warning=FALSE }
+# Mean price by category
+
+p_cat_mean <- ggplot(cat_mean, aes(x = fct_reorder(category, mean_price), y = mean_price)) +
+  geom_col(fill = "grey35") +
+  coord_flip() +
+  scale_y_continuous(
+    breaks = pretty_breaks(8),
+    labels = label_number(big.mark = ",")
+  ) +
+  labs(
+    title = "Mean price by category",
+    x = NULL,
+    y = "Mean price"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+p_cat_mean
+```
+
+### 2.3 Dimensions and Price Relationships
+
+The relationship between product size and price is examined by plotting physical dimensions—depth, height, and width—against log-transformed price. Across all three dimensions, a clear positive association is observed: larger products tend to be more expensive. However, the strength of this relationship varies by dimension.
+
+Width and depth exhibit the strongest associations with price, with correlations approaching that of overall product volume. Height shows a weaker, though still positive, relationship, consistent with the fact that tall products can vary widely in material usage and design complexity. The scatterplots further reveal increasing dispersion at higher price levels, indicating that physical size alone does not fully explain price variation among premium products. This pattern suggests that additional factors—such as category membership and design attributes—play an increasingly important role in the upper price range.
+
+Overall, these findings support the inclusion of size-related variables as key numeric predictors while highlighting the need for models capable of integrating dimensional, categorical, and textual information.
+
+```{r eda-dimensions-vs-price, fig.width=12, fig.height=6, message=FALSE, warning=FALSE }
+# Dimensions vs price (log10)
+
+dims_long <- ikea |>
+  select(price, width, height, depth) |>
+  pivot_longer(c(width, height, depth),
+               names_to = "dimension",
+               values_to = "value") |>
+  filter(!is.na(value), value > 0, !is.na(price), price > 0)
+
+ylim_01_99 <- quantile(dims_long$value, c(.01, .99), na.rm = TRUE)
+
+p_dims <- ggplot(dims_long, aes(price, value)) +
+  geom_point(alpha = 0.15, size = 0.9) +
+  geom_smooth(method = "lm", se = FALSE) +
+  scale_x_log10(
+    breaks = log_breaks(6),
+    labels = label_number(big.mark = ",")
+  ) +
+  coord_cartesian(ylim = ylim_01_99) +
+  facet_wrap(~dimension, scales = "free_y") +
+  labs(
+    title = "Dimensions vs price (log10 price)",
+    x = "Price (log10)",
+    y = "Dimension"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+p_dims
+```
+
+### 2.4 Implications for Modeling
+
+The exploratory analysis highlights several features of the data that directly motivate the modeling strategy adopted in subsequent sections. Strong right skewness in prices supports log transformation of the regression target. The heterogeneous and imbalanced category structure calls for regularization to stabilize estimates across sparse levels.
+
+Finally, the correlated nature of physical dimensions suggests potential multicollinearity, further justifying the use of Elastic Net models that combine shrinkage and variable selection. Together, these insights provide a principled foundation for the regression and classification approaches developed later in the report.
+
+## 3) Data preparation and target construction
+
+This section describes how the raw IKEA product data are transformed into analysis-ready datasets for both price regression and discount classification. The objective is to construct well-defined target variables, ensure internal consistency across predictors, and establish data splits suitable for cross-validated model evaluation.
+
+### 3.1 Cleaning and constructing the discount target
+
+The dataset contains both current prices and historical prices, where available. The historical price variable is stored as a character field and includes non-numeric entries such as “No old price” or descriptive text referring to product bundles. These values cannot be used directly for numerical comparison and must therefore be cleaned before constructing a discount indicator.
+
+To address this, historical prices are filtered to retain only valid numeric strings, which are then parsed into a numeric variable. Products without a valid historical price are treated as non-discounted by construction. This choice reflects the absence of evidence for a price reduction rather than an assumption that no discount exists.
+
+A binary discount target is defined as follows: a product is labeled as discounted if a valid historical price exists and exceeds the current price; otherwise, it is labeled as non-discounted. This definition yields a clear and economically interpretable indicator of promotional pricing. In addition to the binary target, absolute and percentage discount measures are computed for exploratory purposes only and are explicitly excluded from the classification models to avoid target leakage. Categorical predictors are cast as factors, and observations with missing values in core predictors are removed, resulting in a clean dataset suitable for downstream analysis.
+
+```{r build_target, message=FALSE, warning=FALSE}
+# --- 3.0 Construct targets + clean types ---
+
+ikea2 <- ikea |>
+  mutate(
+    old_price_chr = as.character(old_price),
+    old_price_clean = case_when(
+      old_price_chr == "No old price" ~ NA_character_,
+      str_detect(old_price_chr, regex("pack", ignore_case = TRUE)) ~ NA_character_,
+      TRUE ~ old_price_chr
+    ),
+    old_price_num = readr::parse_number(old_price_clean),
+
+    discounted = if_else(!is.na(old_price_num) & old_price_num > price, "1", "0"),
+    discounted = factor(discounted, levels = c("0", "1")),
+
+    # EDA-only helpers (NOT used as predictors in classification)
+    discount_abs = if_else(discounted == "1", old_price_num - price, 0),
+    discount_pct = if_else(discounted == "1", (old_price_num - price) / old_price_num, 0),
+
+    category        = as.factor(category),
+    designer        = as.factor(designer),
+    sellable_online = as.factor(sellable_online),
+    other_colors    = as.factor(other_colors)
+  ) |>
+  drop_na(price, width, height, depth, category, designer, sellable_online, other_colors)
+```
+
+```{r structure, message=FALSE, warning=FALSE}
+
+glimpse(ikea2)
+```
+
+```{r class_balance, message=FALSE, warning=FALSE}
+
+ikea2 |>
+  count(discounted) |>
+  mutate(p = n / sum(n)) |>
+  print()
+```
+
+### 3.2 Exploratory validation of the discount target
+
+Before model training, the constructed discount target is examined using exploratory visualizations. Comparing price distributions between discounted and non-discounted products on a logarithmic scale shows that discounted items are more prevalent among higher-priced products. This pattern suggests that discounts are more common among mid-range and premium items than among low-cost goods.
+
+The distribution of discount percentages among discounted products reveals substantial heterogeneity. While many discounts are modest in size, a meaningful share exceeds 30 percent, indicating considerable variation in promotional intensity. Together, these patterns support the validity of the constructed discount target and indicate that discounting is systematically related to product characteristics rather than being randomly distributed.
+
+```{r discount_plot, message=FALSE, warning=FALSE}
+
+base_colors <- c("0" = "grey70", "1" = "tomato")
+
+p_disc_price <- ggplot(ikea2, aes(x = price, fill = discounted)) +
+  geom_histogram(bins = 50, alpha = 0.6, position = "identity") +
+  scale_x_log10(labels = scales::label_number(big.mark = ",")) +
+  scale_fill_manual(values = base_colors) +
+  labs(
+    title = "Price by discounted (log10 x)",
+    x = "Price (log10)",
+    y = "Count",
+    fill = "Discounted"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"))
+
+p_disc_pct <- ggplot(filter(ikea2, discounted == "1"), aes(discount_pct)) +
+  geom_histogram(bins = 40, fill = "grey35", color = "white") +
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    title = "Discount % among discounted items",
+    x = "Discount %",
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold"))
+
+p_disc_price + p_disc_pct
+```
+
+### 3.3 Train–test split and cross-validation design
+
+To enable robust model evaluation, the cleaned dataset is partitioned into training and test subsets using an 80/20 split. For the classification task, the split is stratified by the discount indicator to preserve class proportions in both subsets, which is particularly important given the observed class imbalance. Separate training and test objects are maintained for regression and classification to ensure clarity and prevent unintended transformations of target variables.
+
+Five-fold cross-validation is applied to the training data in both settings. For classification, folds are stratified by the discount indicator to ensure stable estimation of performance metrics across folds. Evaluation metrics are selected to reflect the distinct objectives of the two tasks, emphasizing predictive accuracy for regression and discrimination performance under class imbalance for classification. This preparation stage yields a clean dataset and a principled validation framework that form the foundation for the regression and classification models developed in subsequent sections.
+
+```{r split data, message=FALSE, warning=FALSE}
+
+set.seed(123)
+
+split_all <- initial_split(ikea2, prop = 0.80, strata = discounted)
+train <- training(split_all)
+test  <- testing(split_all)
+
+tibble(
+  split = c("train", "test"),
+  n = c(nrow(train), nrow(test))
+) |>
+  print()
+```
+
+```{r task_objects, message=FALSE, warning=FALSE}
+
+train_reg <- train
+test_reg  <- test
+
+train_clf <- train |>
+  mutate(discounted = factor(discounted, levels = c("0", "1")))
+
+test_clf  <- test |>
+  mutate(discounted = factor(discounted, levels = c("0", "1")))
+```
+
+```{r cv_folds_metrics, message=FALSE,warning=FALSE}
+
+folds_reg <- vfold_cv(train_reg, v = 5)
+folds_clf <- vfold_cv(train_clf, v = 5, strata = discounted)
+
+reg_metrics <- metric_set(rmse, mae, rsq)
+clf_metrics <- metric_set(roc_auc, pr_auc, accuracy, sens, spec, f_meas)
+```
+
+## 4) Model 1 — PRICE REGRESSION
+
+This section evaluates supervised learning models for predicting IKEA product prices from a common set of product attributes. The predictor set combines categorical descriptors (category, designer, sellable-online status, and whether the product comes in other colors), continuous size measures (width, height, depth), and a simple text-derived feature based on the short description. To make performance comparisons meaningful, all models are trained under the same preprocessing pipeline and are assessed on the same held-out test set using RMSE, MAE, and R\^2. Across these metrics, RMSE captures sensitivity to larger errors, MAE captures typical absolute error, and R\^2 summarizes the proportion of test-set variance explained by the model.
+
+### 4.1 Regression recipe
+
+A single preprocessing recipe is applied across all regression models to ensure a fair comparison. The recipe uses category, designer, sellable-online status, other-colors availability, and product dimensions as predictors, and it constructs an additional numeric feature measuring the character length of the short description. Variables connected to historical pricing and discount construction are excluded from the regression feature set to prevent leakage and to keep the regression task focused on predicting the current price from contemporaneous product characteristics. After feature construction, missing numeric predictors are imputed with the median and missing categorical predictors are imputed with the mode, with explicit handling for unknown and previously unseen levels at prediction time. Rare categories are grouped, categorical predictors are dummy-encoded, zero-variance predictors are removed, and numeric predictors are normalized.
+
+After preprocessing, the baked design matrix contains 35 predictors. This feature count is used to set valid tuning ranges for models whose hyperparameters depend directly on the number of predictors, most notably the mtry parameter in Random Forest and XGBoost.
+
+```{r  Regression recipe, message=FALSE, warning=FALSE}
+
+rec_reg <- recipe(
+  price ~ category + designer + sellable_online + other_colors + width + height + depth + short_description,
+  data = train_reg
+) |>
+  step_mutate(desc_len = str_length(as.character(short_description))) |>
+  step_rm(any_of(c(
+    "short_description",
+    "old_price", "old_price_chr", "old_price_clean", "old_price_num",
+    "discounted", "discount_abs", "discount_pct"
+  ))) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_novel(all_nominal_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.01) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+```
+
+```{r , message=FALSE, warning=FALSE }
+# count predictors AFTER preprocessing (for mtry bounds)
+prep_reg  <- prep(rec_reg)
+baked_reg <- bake(prep_reg, new_data = NULL)
+p_reg     <- max(ncol(baked_reg) - 1, 2)
+
+cat("\n--- REGRESSION: N PREDICTORS AFTER PREP ---\n")
+print(p_reg)
+```
+
+### 4.2 OLS baseline
+
+As a transparent benchmark, an ordinary least squares model is fit using the same recipe. On the test set, the OLS baseline achieves an RMSE of 784, an MAE of 521, and an R\^2 of 0.650. These results indicate that a linear specification with dummy-encoded categorical predictors and standardized numeric predictors captures a substantial fraction of price variation, but leaves considerable error unexplained, consistent with the earlier evidence of a heavy-tailed price distribution and the possibility of non-linear structure.
+
+```{r OLS baseline, message=FALSE, warning=FALSE}
+lm_fit <- workflow() |>
+  add_recipe(rec_reg) |>
+  add_model(linear_reg() |> set_engine("lm")) |>
+  fit(data = train_reg)
+
+lm_pred <- predict(lm_fit, new_data = test_reg) |>
+  bind_cols(test_reg |> select(price))
+
+lm_res <- reg_metrics(lm_pred, truth = price, estimate = .pred) |>
+  mutate(model = "OLS")
+
+print(lm_res)
+```
+
+### 4.3 Elastic Net regression
+
+Elastic Net regression is introduced to improve stability in a feature space that includes many dummy variables and potentially correlated predictors (especially among the size measures and category indicators). The penalty strength and the L1–L2 mixture are tuned using five-fold cross-validation on the training set, and the final model is refit on the full training data using the selected hyperparameters. On the test set, Elastic Net achieves an RMSE of 782, an MAE of 517, and an R\^2 of 0.651. Relative to OLS, the improvements are very small, implying that regularization alone does not substantially change predictive accuracy for this particular specification, even though it remains useful for controlling coefficient instability and reducing reliance on weakly supported category levels.
+
+```{r Elastic Net, message=FALSE, warning=FALSE}
+
+enet_wf <- workflow() |>
+  add_recipe(rec_reg) |>
+  add_model(linear_reg(penalty = tune(), mixture = tune()) |> set_engine("glmnet"))
+
+grid_enet <- grid_regular(
+  penalty(range = c(-4, 1)),
+  mixture(range = c(0, 1)),
+  levels = 8
+)
+
+set.seed(123)
+enet_tune <- tune_grid(
+  enet_wf,
+  resamples = folds_reg,
+  grid = grid_enet,
+  metrics = reg_metrics
+)
+
+
+best_enet <- select_best(enet_tune, metric = "rmse")
+print(best_enet)
+
+```
+
+```{r reng_fit, message=FALSE, warning=FALSE}
+enet_fit <- finalize_workflow(enet_wf, best_enet) |>
+  fit(data = train_reg)
+
+enet_pred <- predict(enet_fit, new_data = test_reg) |>
+  bind_cols(test_reg |> select(price))
+
+enet_res <- reg_metrics(enet_pred, truth = price, estimate = .pred) |>
+  mutate(model = "Elastic Net")
+
+print(enet_res)
+```
+
+### 4.4 Random Forest regression
+
+A Random Forest model is estimated to capture non-linearities and interactions among predictors that linear models cannot represent directly. Hyperparameters are tuned via cross-validation and the chosen configuration is then refit with a larger number of trees before evaluation on the test set. The Random Forest model performs dramatically better than the linear baselines, with a test RMSE of 405, a test MAE of 221, and a test R\^2 of 0.908. The large reduction in both RMSE and MAE indicates that non-linear structure and interactions between product characteristics are central to predicting price accurately in this dataset.
+
+```{r Random Forest, message=FALSE, warning=FALSE}
+
+rf_wf_tune <- workflow() |>
+  add_recipe(rec_reg) |>
+  add_model(
+    rand_forest(mtry = tune(), min_n = tune(), trees = 500) |>
+      set_engine("ranger") |>
+      set_mode("regression")
+  )
+
+set.seed(123)
+rf_grid <- grid_random(
+  mtry(range = c(2L, min(p_reg, 60L))),
+  min_n(range = c(2L, 40L)),
+  size = 20
+)
+
+set.seed(123)
+rf_tune <- tune_grid(
+  rf_wf_tune,
+  resamples = folds_reg,
+  grid = rf_grid,
+  metrics = reg_metrics
+)
+
+
+best_rf <- select_best(rf_tune, metric = "rmse")
+print(best_rf)
+
+
+```
+
+```{r rf_fit, message=FALSE, warning=FALSE}
+rf_fit <- workflow() |>
+  add_recipe(rec_reg) |>
+  add_model(
+    rand_forest(mtry = best_rf$mtry, min_n = best_rf$min_n, trees = 1000) |>
+      set_engine("ranger", importance = "permutation") |>
+      set_mode("regression")
+  ) |>
+  fit(data = train_reg)
+
+rf_pred <- predict(rf_fit, new_data = test_reg) |>
+  bind_cols(test_reg |> select(price))
+
+rf_res <- reg_metrics(rf_pred, truth = price, estimate = .pred) |>
+  mutate(model = "Random Forest")
+
+
+print(rf_res)
+```
+
+### 4.5 XGBoost regression
+
+XGBoost is estimated as a flexible boosted-tree approach designed to achieve strong predictive performance by sequentially correcting errors through additive tree ensembles. Hyperparameters are tuned using a randomized grid, and the final tuned model is evaluated on the test set. XGBoost attains a test RMSE of 389, a test MAE of 223, and a test R\^2of 0.914. Compared with Random Forest, XGBoost yields the lowest RMSE and the highest R\^2, while its MAE is slightly higher than Random Forest. This pattern is consistent with a model that improves performance on larger errors (which RMSE emphasizes) even if typical absolute error remains very similar.
+
+```{r XGBoost regression (params via set_engine), message=FALSE, warning=FALSE}
+
+xgb_wf <- workflow() |>
+  add_recipe(rec_reg) |>
+  add_model(
+    boost_tree(
+      trees = tune(), tree_depth = tune(), learn_rate = tune(),
+      loss_reduction = tune(), sample_size = tune(),
+      mtry = tune(), min_n = tune()
+    ) |>
+      set_engine(
+        "xgboost",
+        nthread = parallel::detectCores(),
+        eval_metric = "rmse"
+      ) |>
+      set_mode("regression")
+  )
+
+set.seed(123)
+xgb_grid <- tibble(
+  trees          = sample(seq(300, 1200, by = 100), 20, replace = TRUE),
+  tree_depth     = sample(2:10, 20, replace = TRUE),
+  learn_rate     = 10^runif(20, -3, -1),
+  loss_reduction = 10^runif(20, -6, 0),
+  sample_size    = runif(20, 0.5, 1.0),
+  mtry           = sample(2:min(p_reg, 60), 20, replace = TRUE),
+  min_n          = sample(2:50, 20, replace = TRUE)
+)
+
+set.seed(123)
+xgb_tune <- tune_grid(
+  xgb_wf,
+  resamples = folds_reg,
+  grid = xgb_grid,
+  metrics = reg_metrics
+)
+
+
+best_xgb <- select_best(xgb_tune, metric = "rmse")
+print(best_xgb)
+
+```
+
+```{r xgb_fit, message=FALSE, warning=FALSE}
+xgb_fit <- finalize_workflow(xgb_wf, best_xgb) |>
+  fit(data = train_reg)
+
+xgb_pred <- predict(xgb_fit, new_data = test_reg) |>
+  bind_cols(test_reg |> select(price))
+
+xgb_res <- reg_metrics(xgb_pred, truth = price, estimate = .pred) |>
+  mutate(model = "XGBoost")
+
+
+print(xgb_res)
+```
+
+### 4.6 Model comparison and diagnostics
+
+Models are compared on the held-out test set using the same metrics. The results show a clear separation between linear approaches and tree-based methods. OLS and Elastic Net cluster tightly around RMSE \approx 780, MAE \approx 520, and R\^2 \approx 0.65. In contrast, Random Forest and XGBoost achieve RMSE values around 400 and R\^2 above 0.90, indicating that most predictable variation in price is captured once flexible non-linear structure is allowed.
+
+Using RMSE as the selection criterion, the best-performing regression model is XGBoost. The predicted-versus-actual plot on log–log scales shows predictions closely tracking the 45-degree line across most of the price range, which indicates that the model captures proportional differences well despite the heavy-tailed outcome distribution. The residuals-versus-fitted diagnostic, however, reveals a mild systematic pattern: residuals are not purely random around zero across the full range of predicted prices. The smooth trend indicates some remaining calibration bias at different price levels, with deviations becoming more visible among higher predicted prices where error variance also increases. This is consistent with the empirical difficulty of modeling premium products whose prices may reflect unobserved quality features not captured by dimensions, category, designer, or the short-description length feature.
+
+```{r Compare regression models best model diagnostics}
+
+reg_compare <- bind_rows(lm_res, enet_res, rf_res, xgb_res) |>
+  select(model, .metric, .estimate)
+
+# REGRESSION MODEL COMPARISON (TEST)
+print(reg_compare)
+
+best_reg_model <- reg_compare |>
+  filter(.metric == "rmse") |>
+  slice_min(.estimate, n = 1, with_ties = FALSE) |>
+  pull(model) |>
+  as.character()
+
+stopifnot(length(best_reg_model) == 1)
+cat("\nBest regression model by RMSE:", best_reg_model, "\n")
+
+best_reg_pred <- switch(
+  best_reg_model,
+  "OLS" = lm_pred,
+  "Elastic Net" = enet_pred,
+  "Random Forest" = rf_pred,
+  "XGBoost" = xgb_pred,
+  stop("Unknown best_reg_model: ", best_reg_model)
+) |>
+  mutate(resid = price - .pred)
+
+```
+
+```{r reg_diagno_plot ,message=FALSE, warning=FALSE }
+
+plot_df <- best_reg_pred |>
+  filter(is.finite(price), is.finite(.pred), price > 0, .pred > 0)
+
+# Visual: predicted vs actual (log-log)
+ggplot(plot_df, aes(price, .pred)) +
+  geom_point(alpha = 0.25) +
+  scale_x_log10(labels = label_number()) +
+  scale_y_log10(labels = label_number()) +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed") +
+  labs(
+    title = paste0("Predicted vs Actual (", best_reg_model, ")"),
+    x = "Actual price (log10)",
+    y = "Predicted price (log10)"
+  )
+
+# Visual: residuals vs fitted
+ggplot(best_reg_pred, aes(.pred, resid)) +
+  geom_point(alpha = 0.25) +
+  geom_smooth(se = FALSE, color = "red") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    title = paste0("Residuals vs Fitted (", best_reg_model, ")"),
+    x = "Predicted price",
+    y = "Residual"
+  )
+```
+
+## 5) Model 2 — DISCOUNT CLASSIFICATION
+
+This section evaluates supervised classification models designed to predict whether an IKEA product is discounted (discounted = 1) based on observable product attributes. Because discounted products are a minority class (as shown earlier), performance is not assessed using accuracy alone. Instead, the evaluation emphasizes threshold-free discrimination metrics (ROC–AUC and PR–AUC), and also reports accuracy, sensitivity, specificity, and F-measure to reflect the practical trade-offs between identifying discounted items and avoiding false positives.
+
+### 5.1) Classification recipe
+
+All classification models share the same preprocessing pipeline to ensure that performance differences reflect the learning algorithms rather than inconsistent feature engineering. Predictors include current price, physical dimensions (width, height, depth), and categorical attributes (category, designer, sellable-online status, and other-colors availability). In addition, a simple text-derived feature (desc_len) is computed from the length of short_description and then the original text field is removed.
+
+Crucially, variables that directly encode the discount construction process—historical price fields and discount magnitude variables—are removed to prevent leakage. Missing numeric values are imputed with medians, categorical values are imputed with the modal category, unseen and missing categorical levels are handled explicitly, rare levels are collapsed, and categorical predictors are dummy-encoded. Finally, predictors are normalized and zero-variance columns are removed, yielding a post-processing feature space of 36 predictors.
+
+```{r clf_recipe, message=FALSE, warning=FALSE}
+ 
+rec_clf <- recipe(
+  discounted ~ price + category + designer + sellable_online + other_colors + width + height + depth + short_description,
+  data = train_clf
+) |>
+  step_mutate(desc_len = str_length(as.character(short_description))) |>
+  step_rm(any_of(c(
+    "short_description",
+    "old_price", "old_price_chr", "old_price_clean", "old_price_num",
+    "discount_abs", "discount_pct"
+  ))) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_impute_mode(all_nominal_predictors()) |>
+  step_unknown(all_nominal_predictors()) |>
+  step_novel(all_nominal_predictors()) |>
+  step_other(all_nominal_predictors(), threshold = 0.01) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+
+prep_clf  <- prep(rec_clf)
+baked_clf <- bake(prep_clf, new_data = NULL)
+p_clf     <- max(ncol(baked_clf) - 1, 2)
+
+print(p_clf)
+```
+
+### 5.2) Logistic baseline
+
+Logistic regression provides a transparent baseline. In this run, the model achieves accuracy of 0.835, but this is largely driven by the dominance of the non-discounted class. Sensitivity is 0.062, meaning the model correctly identifies only a small fraction of discounted products, while specificity is 0.998, indicating it almost always predicts non-discounted items correctly. The resulting F-measure is 0.116, reflecting weak minority-class detection under the default threshold. Despite this, ROC–AUC is 0.690 and PR–AUC is 0.392, which indicates some ranking ability, even though the default decision boundary yields poor recall for discounted items.
+
+```{r Logistic baseline, message=FALSE, warning=FALSE}
+
+logit_fit <- workflow() |>
+  add_recipe(rec_clf) |>
+  add_model(logistic_reg() |> set_engine("glm")) |>
+  fit(data = train_clf)
+
+logit_pred <- predict(logit_fit, new_data = test_clf, type = "prob") |>
+  bind_cols(predict(logit_fit, new_data = test_clf, type = "class")) |>
+  bind_cols(test_clf |> select(discounted))
+
+logit_res <- clf_metrics(
+  logit_pred,
+  truth = discounted,
+  estimate = .pred_class,
+  .pred_1,
+  event_level = "second"
+) |>
+  mutate(model = "Logistic")
+
+#LOGISTIC TEST METRICS
+print(logit_res)
+```
+
+### 5.3) Regularized logistic (glmnet)
+
+A regularized logistic model is introduced to stabilize estimation in the presence of correlated predictors and an expanded dummy-encoded feature space. Cross-validated tuning selects penalty = 0.0139 and mixture = 0, corresponding to a ridge-style solution. Performance changes are small relative to the baseline: ROC–AUC increases slightly to 0.695 and PR–AUC to 0.394, while accuracy (0.835), sensitivity (0.062), specificity (0.998), and F-measure (0.116) remain essentially unchanged. In this dataset and setup, regularization improves stability but does not meaningfully change the model’s ability to recover the minority discounted class at the default threshold.
+
+```{r  Regularized logistic, message=FALSE, warning=FALSE}
+
+logit_enet_wf <- workflow() |>
+  add_recipe(rec_clf) |>
+  add_model(logistic_reg(penalty = tune(), mixture = tune()) |> set_engine("glmnet"))
+
+grid_clf <- grid_regular(
+  penalty(range = c(-4, 1)),
+  mixture(range = c(0, 1)),
+  levels = 8
+)
+
+set.seed(123)
+logit_enet_tune <- tune_grid(
+  logit_enet_wf,
+  resamples = folds_clf,
+  grid = grid_clf,
+  metrics = metric_set(roc_auc, pr_auc),
+  control = control_grid(save_pred = TRUE)
+)
+best_logit_enet <- select_best(logit_enet_tune, metric = "roc_auc")
+print(best_logit_enet)
+
+```
+
+```{r net_test, message=FALSE, warning=FALSE}
+
+# --- finalize + fit (Elastic Net logistic) ---
+logit_enet_fit <- finalize_workflow(logit_enet_wf, best_logit_enet) |>
+  fit(data = train_clf)
+
+# --- predict on test (probabilities + class) ---
+logit_enet_pred <- predict(logit_enet_fit, new_data = test_clf, type = "prob") |>
+  bind_cols(predict(logit_enet_fit, new_data = test_clf, type = "class")) |>
+  bind_cols(test_clf |> select(discounted))
+
+# --- test metrics (yardstick expects class + probability of event) ---
+logit_enet_res <- clf_metrics(
+  logit_enet_pred,
+  truth = discounted,
+  estimate = .pred_class,
+  .pred_1,
+  event_level = "second"
+) |>
+  mutate(model = "Logistic Elastic Net")
+
+# LOGISTIC ELASTIC NET — TEST METRICS
+print(logit_enet_res)
+```
+
+### 5.4) Random Forest classifier
+
+Random Forest substantially improves classification performance, consistent with a setting where discount status depends on non-linear relationships and interactions that linear log-odds models cannot capture. The tuned model achieves accuracy of 0.894, sensitivity of 0.426, specificity of 0.993, and F-measure of 0.585. Importantly, ROC–AUC rises to 0.891 and PR–AUC to 0.754, indicating strong discrimination and much better minority-class retrieval. Compared with logistic models, the Random Forest identifies far more discounted products while maintaining a very low false-positive rate.
+
+```{r rf_clf_wf, message=FALSE, warning=FALSE }
+
+rf_clf_wf <- workflow() |>
+  add_recipe(rec_clf) |>
+  add_model(
+    rand_forest(mtry = tune(), min_n = tune(), trees = 700) |>
+      set_engine("ranger", probability = TRUE) |>
+      set_mode("classification")
+  )
+
+set.seed(123)
+rf_clf_grid <- grid_random(
+  mtry(range = c(2L, min(p_clf, 60L))),
+  min_n(range = c(2L, 50L)),
+  size = 20
+)
+
+set.seed(123)
+rf_clf_tune <- tune_grid(
+  rf_clf_wf,
+  resamples = folds_clf,
+  grid = rf_clf_grid,
+  metrics = metric_set(roc_auc, pr_auc),
+  control = control_grid(save_pred = TRUE)
+)
+
+# RF CLF (BEST BY ROC-AUC) 
+best_rf_clf <- select_best(rf_clf_tune, metric = "roc_auc")
+print(best_rf_clf)
+
+
+```
+
+```{r rf_clf_fit, message=FALSE, warning=FALSE }
+rf_clf_fit <- finalize_workflow(rf_clf_wf, best_rf_clf) |>
+  fit(data = train_clf)
+
+rf_clf_pred <- predict(rf_clf_fit, new_data = test_clf, type = "prob") |>
+  bind_cols(predict(rf_clf_fit, new_data = test_clf, type = "class")) |>
+  bind_cols(test_clf |> select(discounted))
+
+rf_clf_res <- clf_metrics(
+  rf_clf_pred,
+  truth = discounted,
+  estimate = .pred_class,
+  .pred_1,
+  event_level = "second"
+) |>
+  mutate(model = "RF Classifier")
+
+#RF CLASSIFIER TEST METRICS 
+print(rf_clf_res)
+```
+
+### 5.5) XGBoost classifier
+
+XGBoost also performs strongly, but in this run it does not surpass the Random Forest. The tuned XGBoost model reaches accuracy of 0.888, sensitivity of 0.434, specificity of 0.984, and F-measure of 0.574. Its ROC–AUC is 0.845 and PR–AUC is 0.668, which are clearly better than logistic models but below the Random Forest. The sensitivity is slightly higher than Random Forest here (0.434 vs 0.426), but that comes with lower specificity, and overall ranking performance (ROC–AUC and PR–AUC) remains strongest for the Random Forest.
+
+```{r XGBoost classifier (params via set_engine), message=FALSE, warning=FALSE}
+
+xgb_clf_wf <- workflow() |>
+  add_recipe(rec_clf) |>
+  add_model(
+    boost_tree( 
+      trees = tune(), tree_depth = tune(), learn_rate = tune(),
+      loss_reduction = tune(), sample_size = tune(),
+      mtry = tune(), min_n = tune()
+      ) |>
+  set_engine(
+    "xgboost",
+    nthread = parallel::detectCores(),
+    eval_metric = "logloss"
+  ) |>
+  set_mode("classification")
+  )
+
+set.seed(123)
+xgb_clf_grid <- tibble(
+  trees          = sample(seq(300, 1200, by = 100), 25, replace = TRUE),
+  tree_depth     = sample(2:10, 25, replace = TRUE),
+  learn_rate     = 10^runif(25, -3, -1),
+  loss_reduction = 10^runif(25, -6, 0),
+  sample_size    = runif(25, 0.5, 1.0),
+  mtry           = sample(2:min(p_clf, 60), 25, replace = TRUE),
+  min_n          = sample(2:50, 25, replace = TRUE)
+)
+
+set.seed(123)
+xgb_clf_tune <- tune_grid(
+  xgb_clf_wf,
+  resamples = folds_clf,
+  grid = xgb_clf_grid,
+  metrics = metric_set(roc_auc, pr_auc),
+  control = control_grid(save_pred = TRUE)
+)
+
+# XGB CLF TUNING (BEST BY ROC-AUC) 
+best_xgb_clf <- select_best(xgb_clf_tune, metric = "roc_auc")
+print(best_xgb_clf)
+
+
+```
+
+```{r xgb_clf_fit , message=FALSE, warning=FALSE}
+xgb_clf_fit <- finalize_workflow(xgb_clf_wf, best_xgb_clf) |>
+  fit(data = train_clf)
+
+xgb_clf_pred <- predict(xgb_clf_fit, new_data = test_clf, type = "prob") |>
+  bind_cols(predict(xgb_clf_fit, new_data = test_clf, type = "class")) |>
+  bind_cols(test_clf |> select(discounted))
+
+xgb_clf_res <- clf_metrics(
+  xgb_clf_pred,
+  truth = discounted,
+  estimate = .pred_class,
+  .pred_1,
+  event_level = "second"
+) |>
+  mutate(model = "XGBoost Classifier")
+
+#XGBOOST CLASSIFIER TEST METRICS
+print(xgb_clf_res)
+```
+
+### 5.6) Compare classifiers and best-model visuals
+
+Model comparison on the test set confirms that the Random Forest is the best classifier by ROC–AUC (0.891), with the highest PR–AUC (0.754) as well. The ROC curve shows strong separation from the diagonal baseline, indicating reliable ranking across thresholds. The confusion matrix provides an operational view of the default classification threshold: the model produces 55 true positives and only 4 false positives, but it still misses 74 discounted items. This corresponds exactly to sensitivity of 55 / (55 + 74) = 0.426 and specificity of 606 / (606 + 4) = 0.993. The precision–recall curve reinforces the same conclusion and is especially informative under class imbalance, since it reflects minority-class retrieval directly. Finally, the predicted-probability histogram shows meaningful separation between the two classes, but with overlap, implying that observable product features explain a substantial portion—but not all—of the discount mechanism.
+
+```{r clf_compare_table, message=FALSE, warning=FALSE}
+
+clf_compare <- bind_rows(logit_res, logit_enet_res, rf_clf_res, xgb_clf_res) |>
+  select(model, .metric, .estimate)
+
+# CLASSIFIER MODEL COMPARISON (TEST)
+print(clf_compare)
+```
+
+```{r clf_best_pick, message=FALSE, warning=FALSE}
+### 5.6 Select the best classifier + collect its predictions
+
+best_clf_model <- clf_compare |>
+  filter(.metric == "roc_auc") |>
+  slice_max(.estimate, n = 1, with_ties = FALSE) |>
+  pull(model) |>
+  as.character()
+
+stopifnot(length(best_clf_model) == 1)
+cat("\nBest classifier by ROC-AUC:", best_clf_model, "\n")
+
+best_clf_pred <- switch(
+  best_clf_model,
+  "Logistic" = logit_pred,
+  "Logistic Elastic Net" = logit_enet_pred,
+  "RF Classifier" = rf_clf_pred,
+  "XGBoost Classifier" = xgb_clf_pred,
+  stop("Unknown best_clf_model: ", best_clf_model)
+)
+```
+
+```{r clf_roc_curve, message=FALSE, warning=FALSE}
+
+roc_df <- roc_curve(best_clf_pred, truth = discounted, .pred_1, event_level = "second")
+
+ggplot(roc_df, aes(1 - specificity, sensitivity)) +
+  geom_path(linewidth = 1.1) +
+  geom_abline(linetype = "dashed") +
+  coord_equal() +
+  labs(
+    title = paste0("ROC Curve — ", best_clf_model),
+    x = "False Positive Rate",
+    y = "True Positive Rate"
+  )
+```
+
+```{r clf_confusion_matrix, message=FALSE, warning=FALSE}
+
+cm <- conf_mat(best_clf_pred, truth = discounted, estimate = .pred_class)
+
+print(cm)
+
+autoplot(cm, type = "heatmap") +
+  labs(title = paste0("Confusion matrix — ", best_clf_model))
+```
+
+```{r clf_pr_curve, message=FALSE, warning=FALSE}
+
+pr_curve(best_clf_pred, truth = discounted, .pred_1, event_level = "second") |>
+  autoplot() +
+  labs(title = paste0("Precision–Recall Curve — ", best_clf_model))
+```
+
+```{r clf_score_distribution, message=FALSE, warning=FALSE}
+
+best_clf_pred |>
+  filter(!is.na(discounted), !is.na(.pred_1), is.finite(.pred_1)) |>
+  mutate(
+    discounted = factor(discounted, levels = c("0", "1"), labels = c("No", "Yes"))
+  ) |>
+  ggplot(aes(x = .pred_1, fill = discounted)) +
+  geom_histogram(
+    bins = 40,
+    position = "identity",
+    alpha = 0.55,
+    color = "white",
+    linewidth = 0.25
+  ) +
+  scale_x_continuous(
+    labels = scales::label_percent(accuracy = 1),
+    breaks = seq(0, 1, by = 0.2)
+  ) +
+  coord_cartesian(xlim = c(0, 1)) +
+  labs(
+    title = "Predicted probability of discount",
+    subtitle = paste0("Best classifier: ", best_clf_model),
+    x = "Predicted P(discounted = Yes)",
+    y = "Number of products",
+    fill = "Actual class"
+  ) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold"),
+    legend.position = "right"
+  )
+```
+
+## 6) Final summaries
+
+```{r  REGRESSION TEST METRICS , message=FALSE, warning=FALSE}
+
+#REGRESSION TEST METRICS
+print(reg_compare)
+
+```
+
+```{r CLASSIFICATION TEST METRICS, message=FALSE, warning=FALSE }
+#CLASSIFICATION TEST METRICS
+print(clf_compare)
+```
+
+This report examined two related predictive tasks using IKEA product data: price regression and discount classification. Across both tasks, multiple supervised learning models were estimated under a unified preprocessing and validation framework, allowing direct and meaningful comparison of linear, regularized, and non-linear approaches.
+
+For the price regression task, linear models provide a useful baseline but are clearly limited in their ability to capture the complexity of price formation. The ordinary least squares model explains approximately 65% of the variance in prices, with an RMSE of 784 and a mean absolute error of 521. Introducing Elastic Net regularization yields only marginal improvements, with RMSE decreasing slightly to 782 and R² remaining essentially unchanged at 0.651. This indicates that while regularization stabilizes estimation in a high-dimensional feature space, it does not substantially improve predictive accuracy when the underlying relationships are strongly non-linear.
+
+Tree-based models deliver a decisive performance improvement. The Random Forest regression model reduces RMSE to 405 and MAE to 221, while increasing R² to 0.908, demonstrating its ability to model complex interactions between product dimensions, categories, and design attributes. XGBoost further improves performance, achieving the lowest RMSE (389) and the highest explained variance (R² = 0.914). Diagnostic plots confirm that XGBoost predictions closely track observed prices across the full range, including high-priced items, although residual dispersion increases at the upper end of the price distribution. Overall, XGBoost is the best-performing regression model under the chosen evaluation criteria, offering the most accurate and stable price predictions.
+
+For the discount classification task, class imbalance plays a central role in model evaluation. Discounted products represent a minority of observations, making accuracy alone a misleading metric. The logistic regression baseline achieves an accuracy of 0.835, but this masks extremely low sensitivity (0.062) and a correspondingly low F-measure (0.116). The model almost always predicts the majority non-discounted class, resulting in high specificity (0.998) but poor detection of discounted items. Regularized logistic regression behaves almost identically, with only negligible improvements in ROC–AUC and PR–AUC, confirming that linear log-odds models are not well suited to capturing the structure of discount assignment in this dataset.
+
+Non-linear classifiers provide a substantial improvement. The Random Forest classifier achieves a ROC–AUC of 0.891and a PR–AUC of 0.754, along with a sensitivity of 0.426 and specificity of 0.993. This represents a large gain in the model’s ability to identify discounted products while maintaining a very low false-positive rate. The confusion matrix shows that the model correctly identifies a meaningful share of discounted items (55 true positives) with only four false positives, reflecting a strong balance between recall and precision under the default threshold. XGBoost also performs well, but does not surpass Random Forest on either ROC–AUC (0.845) or PR–AUC (0.668), indicating slightly weaker ranking performance for the minority class under this tuning configuration. Taken together, the results show a clear pattern across both tasks. Linear models are informative but insufficient when relationships between predictors and outcomes are non-linear and interaction-driven. Tree-based methods dominate in both regression and classification settings, with XGBoost providing the strongest price predictions and Random Forest delivering the most reliable discount classification. At the same time, even the best-performing classification model exhibits overlap in predicted probabilities between discounted and non-discounted products, suggesting that discounting decisions are influenced by additional factors not fully captured by observable product characteristics alone.
+
+In summary, this analysis demonstrates the value of flexible machine learning models for retail price analytics while also highlighting their limits. Physical dimensions, category membership, and design attributes explain a substantial share of price variation and discount likelihood, but promotional pricing remains only partially predictable from product-level features. These findings underscore the importance of non-linear modeling while motivating future extensions that incorporate temporal, strategic, or market-level information.
+
+### Appendix — Extra diagnostics and supplementary visualizations
+
+#### A1) Correlation structure among numeric predictors
+
+The correlation heatmap summarizes pairwise linear associations among the numeric predictors and log-transformed price. Product width exhibits the strongest correlation with log(price), followed by depth, while height shows a noticeably weaker association. Correlations among the dimensional variables themselves are moderate, indicating the presence of multicollinearity without complete redundancy. This structure confirms that product size is a major driver of price variation while also justifying the use of regularization and non-linear models that are robust to correlated predictors.
+
+```{r Correlation heatmap (numeric predictors)}
+
+num_vars <- ikea |>
+  select(price, width, height, depth) |>
+  mutate(price_log = log(price)) |>
+  select(-price)
+
+corr_mat <- cor(num_vars, use = "pairwise.complete.obs")
+
+corr_df <- as.data.frame(as.table(corr_mat)) |>
+  as_tibble() |>
+  rename(var1 = Var1, var2 = Var2, corr = Freq)
+
+ggplot(corr_df, aes(var1, var2, fill = corr)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0) +
+  labs(
+    title = "Correlation matrix (numeric predictors)",
+    x = NULL, y = NULL, fill = "Correlation"
+  ) +
+  theme_minimal()
+```
+
+#### A2) Price–volume relationship
+
+Plotting log(price) against log(product volume) reveals a strong, approximately linear relationship, indicating that price scales multiplicatively with physical size. The dispersion of prices increases with volume, particularly among larger products, suggesting heteroskedasticity and the presence of additional unobserved factors influencing premium pricing. This pattern provides further support for log-scale modeling and explains why flexible models outperform linear baselines at higher price levels.
+
+```{r}
+
+ikea |>
+  mutate(volume = width * height * depth) |>
+  ggplot(aes(volume, price)) +
+  geom_point(alpha = 0.2) +
+  scale_x_log10() +
+  scale_y_log10() +
+  geom_smooth(method = "lm", se = FALSE, color = "black") +
+  labs(
+    title = "Price vs product volume (log–log scale)",
+    x = "Volume (log)",
+    y = "Price (log)"
+  )
+```
+
+#### A3) Discount probability by category
+
+Discount rates vary substantially across product categories. Storage-intensive and high-ticket categories such as chests of drawers and wardrobes display the highest probability of being discounted, while children’s and nursery furniture exhibit very low discount incidence. High-volume categories such as tables, desks, and chairs show intermediate discount rates, indicating that discounting is not simply a function of category popularity. These descriptive differences suggest that category membership captures meaningful structural variation in promotional strategies, while category sample size affects the stability of estimated discount rates.
+
+```{r Discount probability by category }
+
+disc_cat <- ikea2 |>
+  group_by(category) |>
+  summarise(
+    disc_rate = mean(discounted == "1"),
+    n = n(),
+    .groups = "drop"
+  ) |>
+  filter(n > 30) |>
+  arrange(desc(disc_rate))
+
+#DISCOUNT RATE BY CATEGORY (n > 30) 
+print(disc_cat, n = 30)
+
+ggplot(disc_cat, aes(x = fct_reorder(category, disc_rate), y = disc_rate)) +
+  geom_col(fill = "grey40") +
+  coord_flip() +
+  scale_y_continuous(labels = percent_format()) +
+  labs(
+    title = "Discount probability by category",
+    x = NULL,
+    y = "Share discounted"
+  )
+```
+
+#### A4) Absolute prediction error distribution (best regression model)
+
+The distribution of absolute prediction errors for the best-performing regression model (XGBoost) shows a median error of approximately €109 and a 90th percentile of roughly €550. While typical prediction accuracy is high, the right tail of the error distribution indicates that a subset of products—primarily high-priced items—remain difficult to predict precisely. This pattern is consistent with earlier evidence of increasing variance at higher price levels and highlights the limits of purely attribute-based price prediction.
+
+```{r Absolute error distribution (best regression model)}
+
+err_df <- best_reg_pred |>
+  mutate(
+    abs_error = abs(price - .pred),
+    abs_error_log1p = log1p(abs_error)
+  )
+
+med <- median(err_df$abs_error, na.rm = TRUE)
+p90 <- quantile(err_df$abs_error, 0.90, na.rm = TRUE)
+
+#ABS ERROR SUMMARY (BEST REG)
+print(tibble(
+  median_abs_error = med,
+  p90_abs_error = as.numeric(p90)
+))
+
+ggplot(err_df, aes(x = abs_error_log1p)) +
+  geom_histogram(
+    bins = 50,
+    fill = "grey35",
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_vline(
+    xintercept = log1p(med),
+    linetype = "solid",
+    linewidth = 0.8
+  ) +
+  geom_vline(
+    xintercept = log1p(p90),
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  scale_x_continuous(
+    breaks = log1p(c(0, 5, 10, 25, 50, 100, 250, 500, 1000)),
+    labels = comma(c(0, 5, 10, 25, 50, 100, 250, 500, 1000))
+  ) +
+  labs(
+    title = "Absolute prediction error (best regression model)",
+    subtitle = paste0(
+      "Median = ", comma(round(med, 1)),
+      " | 90th percentile = ", comma(round(p90, 1))
+    ),
+    x = "Absolute error (original units)",
+    y = "Count"
+  ) +
+  theme(
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold"),
+    axis.title = element_text(face = "bold")
+  )
+```
+
+#### A5) Elastic Net coefficient paths for designers
+
+The Elastic Net coefficient paths illustrate how designer-specific effects evolve as the regularization strength increases. Most designer coefficients shrink rapidly toward zero, indicating weak or unstable associations with price once other predictors are controlled for. A small subset of designers retains relatively stable positive or negative coefficients at the selected penalty level, suggesting persistent conditional associations. These paths reflect regularized partial effects rather than causal or quality rankings and serve primarily as a diagnostic of feature stability under penalization.
+
+```{r,A5_enet_paths, fig.width=11, fig.height=7, out.width="100%"}
+
+
+best_enet <- select_best(enet_tune, metric = "rmse")
+enet_final <- finalize_workflow(enet_wf, best_enet) |> fit(data = train_reg)
+
+# ------------------------------------------------------------
+# 1) Build paths table from glmnet fit (creates `paths`)
+# ------------------------------------------------------------
+glmnet_fit <- extract_fit_parsnip(enet_final)$fit
+
+beta_mat <- as.matrix(glmnet_fit$beta)   # p x L
+lambda   <- glmnet_fit$lambda            # length L
+L        <- length(lambda)
+
+colnames(beta_mat) <- as.character(seq_len(L))
+
+paths <- as_tibble(beta_mat, rownames = "term") |>
+  pivot_longer(-term, names_to = "lambda_index", values_to = "beta") |>
+  mutate(
+    lambda_index   = as.integer(lambda_index),
+    lambda         = lambda[lambda_index],
+    neg_log_lambda = -log(lambda)
+  ) |>
+  select(term, lambda, neg_log_lambda, beta)
+
+# ------------------------------------------------------------
+# 2) Locate λ* on the glmnet grid (x_star) + coefficients at λ*
+# ------------------------------------------------------------
+lambda_star <- best_enet$penalty
+i_star <- which.min(abs(lambda - lambda_star))
+lambda_star_actual <- lambda[i_star]
+x_star <- -log(lambda_star_actual)
+
+coef_star <- tibble(
+  term = rownames(beta_mat),
+  beta = as.numeric(beta_mat[, i_star])
+) |>
+  filter(beta != 0) |>
+  mutate(abs_beta = abs(beta)) |>
+  arrange(desc(abs_beta))
+
+# ------------------------------------------------------------
+# 3) Designers-only paths + clean labels + choose top K by |beta|
+# ------------------------------------------------------------
+paths_designers <- paths |>
+  filter(str_detect(term, "^designer_"))
+
+designer_labels <- paths_designers |>
+  distinct(term) |>
+  mutate(
+    term_pretty = term |>
+      str_remove("^designer_") |>
+      str_replace_all("_", " ") |>
+      str_squish()
+  )
+
+coef_star_designers <- coef_star |>
+  filter(str_detect(term, "^designer_")) |>
+  arrange(desc(abs_beta))
+
+K <- 12
+
+top_designers <- coef_star_designers |>
+  slice_head(n = min(K, nrow(coef_star_designers))) |>
+  pull(term)
+
+paths_designers_hi <- paths_designers |>
+  left_join(designer_labels, by = "term") |>
+  mutate(
+    is_top = term %in% top_designers,
+    term_pretty = if_else(is_top, term_pretty, NA_character_)
+  )
+
+# Labels at λ* (only top designers)
+label_df <- paths_designers_hi |>
+  filter(is_top, near(lambda, lambda_star_actual)) |>
+  mutate(
+    sign = factor(if_else(beta >= 0, "Positive", "Negative"),
+                  levels = c("Negative", "Positive"))
+  )
+
+# Dummy points to FORCE a visible fill legend (Positive/Negative)
+sign_legend_df <- tibble(
+  neg_log_lambda = x_star,
+  beta = 0,
+  sign = factor(c("Negative", "Positive"), levels = c("Negative", "Positive"))
+)
+
+# ------------------------------------------------------------
+# 4) Plot 
+# ------------------------------------------------------------
+p_enet_designers <- ggplot(
+  paths_designers_hi,
+  aes(x = neg_log_lambda, y = beta, group = term)
+) +
+  geom_hline(yintercept = 0, linewidth = 0.40, alpha = 0.7) +
+  geom_line(color = "grey70", linewidth = 0.60, alpha = 0.35) +
+
+  geom_line(
+    data = filter(paths_designers_hi, is_top),
+    aes(color = term_pretty),
+    linewidth = 1.25,
+    alpha = 0.95
+  ) +
+
+  geom_vline(xintercept = x_star, linetype = "dashed", linewidth = 1.0) +
+
+  ggrepel::geom_label_repel(
+    data = label_df,
+    aes(label = term_pretty, fill = sign),
+    size = 3.3,
+    label.size = 0.2,
+    box.padding = 0.35,
+    point.padding = 0.15,
+    min.segment.length = 0,
+    show.legend = FALSE
+  ) +
+
+  # invisible points ONLY to create the fill legend
+  geom_point(
+    data = sign_legend_df,
+    aes(x = neg_log_lambda, y = beta, fill = sign),
+    inherit.aes = FALSE,
+    shape = 21,
+    size = 4,
+    alpha = 0,
+    show.legend = TRUE
+  ) +
+
+  scale_fill_manual(values = c("Negative" = "red", "Positive" = "green")) +
+  scale_x_continuous(breaks = scales::pretty_breaks(10)) +
+  scale_y_continuous(breaks = scales::pretty_breaks(8)) +
+
+  labs(
+    title = "Elastic Net coefficient paths — Designers only",
+    subtitle = paste0(
+      "Dashed line = selected \u03BB* (closest in grid): ", signif(lambda_star_actual, 3),
+      " | mixture = ", signif(best_enet$mixture, 3),
+      " | highlighted designers = top ", K
+    ),
+    x = expression(-log(lambda)),
+    y = "Coefficient",
+    color = "Designer",
+    fill  = "Sign at \u03BB*"
+  ) +
+
+  guides(
+    fill = guide_legend(
+      override.aes = list(shape = 21, size = 4, alpha = 1, colour = "grey25"),
+      title.position = "top"
+    ),
+    color = guide_legend(title.position = "top")
+  ) +
+
+  theme_minimal(base_size = 14) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major = element_line(linewidth = 0.45),
+
+    plot.title = element_text(face = "bold", size = 18),
+    plot.subtitle = element_text(size = 12),
+
+    axis.title = element_text(face = "bold", size = 16),
+    axis.text  = element_text(size = 13),
+    axis.ticks = element_line(linewidth = 0.6),
+    axis.ticks.length = grid::unit(0.18, "cm"),
+
+    legend.title = element_text(face = "bold", size = 12),
+    legend.text  = element_text(size = 11)
+  )
+
+print(p_enet_designers)
+```
+
+#### A6) Comparative RMSE across regression models
+
+A compact comparison of test-set RMSE across regression models highlights the performance hierarchy observed throughout the analysis. XGBoost achieves the lowest RMSE, followed closely by Random Forest, with Elastic Net and OLS performing substantially worse. This ordering reinforces the conclusion that non-linear models capture important interactions and heterogeneity that linear approaches cannot adequately represent in this dataset.
+
+```{r Simple bar chart: RMSE by regression model}
+
+
+reg_compare |>
+  filter(.metric == "rmse") |>
+  mutate(model = fct_reorder(model, .estimate, .desc = FALSE)) |>
+  ggplot(aes(x = model, y = .estimate)) +
+  geom_col(fill = "grey35", width = 0.7) +
+  geom_text(
+    aes(label = number(.estimate, accuracy = 0.1)),
+    vjust = -0.4, size = 4
+  ) +
+  coord_cartesian(
+    ylim = c(
+      0,
+      max(reg_compare$.estimate[reg_compare$.metric == "rmse"]) * 1.12
+    )
+  ) +
+  labs(
+    title = "Test RMSE by regression model",
+    subtitle = "Lower RMSE = better out-of-sample predictive accuracy",
+    x = NULL,
+    y = "RMSE"
+  ) +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.x = element_text(face = "bold"),
+    plot.title = element_text(face = "bold")
+  )
+```
