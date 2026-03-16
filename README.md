@@ -35,6 +35,26 @@ The two tasks are treated separately to avoid information leakage and preserve c
 
 tidyverse, tidymodels, glmnet, ranger, xgboost, patchwork, ggrepel, scales, ragg
 
+## Selected Results
+
+### Products by Category
+![Products by category](figures/01_products_by_category.png)
+
+### Predicted vs Actual Price (XGBoost)
+![Predicted vs Actual price on log-log scale](figures/02_predicted_vs_actual_xgboost.png)
+
+### Test RMSE by Regression Model
+![Test RMSE comparison across four regression models](figures/03_test_rmse_comparison.png)
+
+### Elastic Net Coefficient Paths
+![Elastic Net regularization paths showing top predictor coefficients](figures/04_elastic_net_coefficient_paths.png)
+
+### ROC Curve (Random Forest Classifier)
+![ROC curve for the best discount classifier](figures/05_roc_curve_rf_classifier.png)
+
+### Discount Probability by Category
+![Share of discounted products by furniture category](figures/06_discount_probability_by_category.png)
+
 ## Project Structure
 
 ```
@@ -43,6 +63,7 @@ tidyverse, tidymodels, glmnet, ranger, xgboost, patchwork, ggrepel, scales, ragg
 ├── First Assignment/
 │   └── ikea_data.csv                # IKEA product dataset
 ├── A5_enet_paths.png                # Elastic Net regularization paths plot
+├── figures/                         # Key result figures for README
 ├── style_updated.css                # Custom HTML styling
 └── README.md
 ```
