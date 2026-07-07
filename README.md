@@ -1,8 +1,15 @@
 # IKEA Price Prediction and Discount Classification
 
-**End-to-End ML Workflow — Statistics & Data Science II**
+**End-to-end machine-learning workflow on 3,694 IKEA products: price regression and discount classification with a leakage-safe, cross-validated pipeline.**
 
-Abdullah Tadmuri | Master in Computational Social Science | UC3M | 2025–2026
+![R](https://img.shields.io/badge/R-4.3+-276DC3?style=flat-square&logo=r&logoColor=white)
+![tidymodels](https://img.shields.io/badge/tidymodels-1A162D?style=flat-square)
+![XGBoost](https://img.shields.io/badge/XGBoost-EC4E20?style=flat-square)
+![glmnet](https://img.shields.io/badge/Elastic%20Net-glmnet-8B4513?style=flat-square)
+![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
+
+> Coursework for Statistics & Data Science II, MSc Computational Social Science, UC3M (2025-2026).
+> Course grade: Matricula de Honor (10/10, highest distinction).
 
 ## Overview
 
@@ -70,4 +77,11 @@ tidyverse, tidymodels, glmnet, ranger, xgboost, patchwork, ggrepel, scales, ragg
 
 ## License
 
-Academic project — UC3M, 2026.
+Code is released under the [MIT License](LICENSE).
+
+## Author
+
+**Abdullah Tadmuri** | MSc Computational Social Science, Universidad Carlos III de Madrid
+
+[![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?style=flat-square&logo=linkedin&logoColor=white)](https://linkedin.com/in/abdullah-tadmuri-500467203)
+[![GitHub](https://img.shields.io/badge/Portfolio-181717?style=flat-square&logo=github&logoColor=white)](https://github.com/ATadmuri-hub)
